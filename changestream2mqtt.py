@@ -13,6 +13,7 @@ import aiohttp
 import paho.mqtt.client as mqtt
 import pymongo
 from bson.json_util import dumps
+from pymongo.errors import ConnectionFailure, CursorNotFound, PyMongoError
 
 from collection_handlers import NotificationDependencies
 from collection_handlers import checkins, rejections
@@ -26,6 +27,7 @@ COLLECTION_HANDLERS = {
     "checkins": checkins.handle_change,
     "rejections": rejections.handle_change,
 }
+WATCH_RETRY_MAX_SECONDS = 30
 
 
 def configure_logging():
@@ -161,14 +163,36 @@ def publish_to_mqtt(mqttclient, collection, operation, document):
 
 
 def read_changes(database, status):
-    try:
+    """Reopen the watch from its latest token after transient MongoDB errors."""
+    resume_token = None
+    retry_delay = 1
+    while True:
         # A $match stage with updateLookup can cause resume-token errors.
-        with database.watch([], full_document="updateLookup") as change_stream:
-            yield from change_stream
-    except pymongo.errors.PyMongoError:
-        status.mongodb_lost("watch_error")
-        raise
-    status.mongodb_lost("stream_closed")
+        watch_options = {"full_document": "updateLookup"}
+        if resume_token is not None:
+            watch_options["resume_after"] = resume_token
+        try:
+            with database.watch([], **watch_options) as change_stream:
+                resume_token = change_stream.resume_token
+                while change_stream.alive:
+                    change = change_stream.try_next()
+                    # Empty batches can advance the token during idle periods.
+                    resume_token = change_stream.resume_token
+                    retry_delay = 1
+                    if change is not None:
+                        yield change
+        except PyMongoError as error:
+            status.mongodb_lost("watch_error")
+            if not (isinstance(error, (ConnectionFailure, CursorNotFound))
+                    or error.has_error_label("ResumableChangeStreamError")):
+                raise
+            logger.warning("MongoDB watch interrupted (%s). Retrying in %s seconds.",
+                           type(error).__name__, retry_delay)
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, WATCH_RETRY_MAX_SECONDS)
+        else:
+            status.mongodb_lost("stream_closed")
+            return
 
 
 def main():

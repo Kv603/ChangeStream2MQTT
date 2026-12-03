@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import changestream2mqtt as app
 from bson import ObjectId
@@ -276,6 +276,30 @@ class SlackChangeTests(unittest.TestCase):
         self.assertEqual(rendered, "2026-08-18 07:12:00 PM EDT")
 
 
+class FakeChangeStream:
+    def __init__(self, *polls, resume_token=None):
+        self._polls = iter(polls)
+        self.resume_token = resume_token
+        self.alive = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.alive = False
+
+    def try_next(self):
+        try:
+            poll = next(self._polls)
+        except StopIteration:
+            self.alive = False
+            return None
+        if isinstance(poll, Exception):
+            raise poll
+        change, self.resume_token = poll
+        return change
+
+
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
         self.database = MagicMock()
@@ -348,10 +372,10 @@ class DispatcherTests(unittest.TestCase):
         normal_change = self.change("widgets", operation="update")
         normal_change["fullDocument"] = None
         watch = self.database.watch
-        watch.return_value.__enter__.return_value = [
-            self.change("ledger_entries"),
-            normal_change,
-        ]
+        watch.return_value = FakeChangeStream(
+            (self.change("ledger_entries"), {"_data": "ledger"}),
+            (normal_change, {"_data": "normal"}),
+        )
         packet_ids = count(1)
         success = SimpleNamespace(is_failure=False)
         self.mqtt.is_connected.return_value = True
@@ -392,10 +416,17 @@ class DispatcherTests(unittest.TestCase):
                             for call in self.mqtt.publish.call_args_list))
         slack.assert_not_called()
 
-    def test_main_reports_stream_loss_and_exits_after_failed_pymongo_resume(self):
-        failure = app.pymongo.errors.AutoReconnect("resume attempt failed")
+    def test_main_recovers_after_pymongo_cannot_find_a_primary(self):
+        failure = app.pymongo.errors.ServerSelectionTimeoutError("no primary")
+        before = self.change("widgets", operation="insert")
+        after = self.change("widgets", operation="update")
+        idle_token = {"_data": "idle high-water mark"}
+        original = FakeChangeStream(
+            (before, {"_data": "first change"}), (None, idle_token), failure,
+        )
+        reopened = FakeChangeStream((after, {"_data": "second change"}))
         watch = self.database.watch
-        watch.return_value.__enter__.return_value.__iter__.side_effect = failure
+        watch.side_effect = [original, failure, reopened]
         settings = {"MQTT_HOST": "broker", "CHANGE_STREAM_DB": "mongodb://database"}
         with (
             patch.dict(os.environ, settings, clear=True),
@@ -403,20 +434,72 @@ class DispatcherTests(unittest.TestCase):
             patch.object(app.mqtt, "Client", return_value=self.mqtt),
             patch.object(app.pymongo, "MongoClient") as mongo_client,
             patch.object(app, "StatusReporter") as reporter,
+            patch.object(app, "process_mongo_update") as process_change,
+            patch.object(app.time, "sleep") as sleep,
+            self.assertLogs(app.logger, "WARNING") as logs,
         ):
             client = mongo_client.return_value
             client.__enter__.return_value = client
             client.makerauth = self.database
-            with self.assertRaises(app.pymongo.errors.AutoReconnect) as raised:
-                app.main()
+            app.main()
 
-        self.assertIs(raised.exception, failure)
-        watch.assert_called_once_with([], full_document="updateLookup")
-        reporter.return_value.mongodb_lost.assert_called_once_with("watch_error")
+        self.assertEqual(watch.call_args_list, [
+            call([], full_document="updateLookup"),
+            call([], full_document="updateLookup", resume_after=idle_token),
+            call([], full_document="updateLookup", resume_after=idle_token),
+        ])
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        self.assertTrue(all("ServerSelectionTimeoutError" in log for log in logs.output))
+        self.assertFalse(original.alive)
+        self.assertEqual(process_change.call_args_list, [
+            call(before, self.database, reporter.return_value),
+            call(after, self.database, reporter.return_value),
+        ])
+        self.assertEqual(reporter.return_value.record_change_received.call_count, 2)
+        self.assertEqual(reporter.return_value.mongodb_lost.call_args_list, [
+            call("watch_error"), call("watch_error"), call("stream_closed"),
+        ])
         reporter.return_value.close.assert_called_once()
         client.__exit__.assert_called_once()
         self.mqtt.disconnect.assert_called_once()
         self.mqtt.loop_stop.assert_called_once()
+
+    def test_watch_caps_backoff_and_resumes_from_initial_token(self):
+        failure = app.pymongo.errors.ServerSelectionTimeoutError("no primary")
+        token = {"_data": "initial batch"}
+        self.database.watch.side_effect = [
+            FakeChangeStream(failure, resume_token=token),
+            *([failure] * 6),
+            FakeChangeStream(),
+        ]
+        with patch.object(app.time, "sleep") as sleep, self.assertLogs(app.logger, "WARNING"):
+            self.assertEqual(list(app.read_changes(self.database, MagicMock())), [])
+
+        self.assertEqual(sleep.call_args_list, [call(seconds) for seconds in (1, 2, 4, 8, 16, 30, 30)])
+        self.assertEqual(self.database.watch.call_args_list, [
+            call([], full_document="updateLookup"),
+            *([call([], full_document="updateLookup", resume_after=token)] * 7),
+        ])
+
+    def test_watch_surfaces_expired_resume_token(self):
+        failure = app.pymongo.errors.OperationFailure("change stream history lost", code=286)
+        status = MagicMock()
+        token = {"_data": "expired"}
+        self.database.watch.side_effect = [
+            FakeChangeStream(app.pymongo.errors.AutoReconnect(), resume_token=token),
+            failure,
+        ]
+        with patch.object(app.time, "sleep") as sleep, self.assertLogs(app.logger, "WARNING"):
+            with self.assertRaises(app.pymongo.errors.OperationFailure) as raised:
+                list(app.read_changes(self.database, status))
+
+        self.assertIs(raised.exception, failure)
+        sleep.assert_called_once_with(1)
+        self.assertEqual(self.database.watch.call_args_list, [
+            call([], full_document="updateLookup"),
+            call([], full_document="updateLookup", resume_after=token),
+        ])
+        self.assertEqual(status.mongodb_lost.call_args_list, [call("watch_error")] * 2)
 
 
 if __name__ == "__main__":
