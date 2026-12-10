@@ -120,6 +120,20 @@ def process_mongo_update(update_change, database, mqttclient):
     if collection.startswith("ledger_"):
         return
     operation = update_change["operationType"]
+    if collection in ("reservation_cache_revisions", "reservation_attendance_receipts"):
+        return
+    if collection == "audit_logs" and (update_change.get("fullDocument") or {}).get("resource_type") == "WelcomepiStation":
+        return
+    if collection == "welcomepi_stations":
+        # Credential digests and grants never leave the database over MQTT.
+        # Internal attendance guards serialize scans with admin mutations.
+        changed = update_change.get("updateDescription", {}).get("updatedFields", {})
+        if operation == "update" and set(changed) == {"attendance_guard"}:
+            return
+        station_id = update_change.get("documentKey", {}).get("_id")
+        if station_id is not None and operation in ("insert", "update", "replace", "delete"):
+            publish_to_mqtt(mqttclient, collection, "changed", dumps({"_id": station_id}))
+        return
     has_full_document = "fullDocument" in update_change
     if has_full_document:
         document = update_change["fullDocument"]

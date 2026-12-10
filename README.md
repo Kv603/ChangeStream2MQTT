@@ -1,4 +1,6 @@
 # ChangeStream2MQTT
+
+Station configuration changes publish a QoS 2 ID-only notice on `welcomepi_stations/changed`. Grant the bridge write permission and registered kiosks read permission. The bridge skips internal scan guards, attendance receipts, cache revisions and station audit records. Digests and grants stay out of forwarded payloads and bridge logs.
 Ingests MongoDB Atlas Changestream and replicates changes to MQTT
 
 The bridge skips events from collections whose names start with `ledger_`

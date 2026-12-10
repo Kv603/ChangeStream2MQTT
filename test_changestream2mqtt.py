@@ -34,6 +34,30 @@ class LedgerExclusionTests(unittest.TestCase):
         logger.warning.assert_not_called()
 
 
+class StationChanges(unittest.TestCase):
+    def test_internal_records_and_station_grant_audits_stay_in_mongodb(self):
+        for collection in ("reservation_cache_revisions", "reservation_attendance_receipts", "audit_logs"):
+            event = {"ns": {"coll": collection}, "operationType": "insert",
+                     "fullDocument": {"resource_type": "WelcomepiStation", "after_snapshot": {"grants": ["private"]}}}
+            with patch.object(app, "publish_to_mqtt") as publish:
+                app.process_mongo_update(event, None, None)
+                publish.assert_not_called()
+
+    def test_station_operations_publish_only_the_identifier(self):
+        station = ObjectId()
+        for operation in ("insert", "update", "replace", "delete"):
+            event = {"ns": {"coll": "welcomepi_stations"}, "operationType": operation,
+                     "documentKey": {"_id": station}, "fullDocument": {"token_digest": "hidden", "grants": ["private"]}}
+            with patch.object(app, "publish_to_mqtt") as publish:
+                app.process_mongo_update(event, None, None)
+                self.assertEqual(publish.call_args.args[1:3], ("welcomepi_stations", "changed"))
+                self.assertEqual(app.dumps({"_id": station}), publish.call_args.args[3])
+                event["operationType"] = "update"
+                event["updateDescription"] = {"updatedFields": {"attendance_guard": 1}}
+                app.process_mongo_update(event, None, None)
+                self.assertEqual(publish.call_count, 1)
+
+
 def dependencies(now_ms=1_800_000_000_000):
     """Return synchronous test doubles for handler transports."""
     push = AsyncMock(return_value=True)
