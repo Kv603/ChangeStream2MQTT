@@ -10,6 +10,8 @@ output.
 
 ## Docker configuration
 
+For an Atlas Free cluster, follow the [M0 deployment guide](docs/atlas-m0.md) for database access, the three worker commands, pilot checks and rollback.
+
 Create `changestream2mqtt.env` with the connection settings for your
 deployment. Replace these example endpoints with ones reachable from the
 container.
@@ -128,7 +130,7 @@ Keep the existing bridge service running. Deploy its internal collection exclusi
 | Command | Purpose and grants |
 | --- | --- |
 | `python directory_sync.py indexes` | Run once with an operator credential able to list/create collections and create indexes. Creates head, changes, checkpoint, marker and outbox under the `welcomepi_directory_` prefix, with journal uniqueness, outbox delivery and seven-day TTL indexes. Safe to rerun. |
-| `python directory_sync.py roles` | As a role administrator, install the dedicated `welcomepiDirectoryReader`, `welcomepiDirectoryTracker` and `welcomepiDirectoryPublisher` roles. Rerunning replaces those three role definitions. Assign them to the intended accounts separately. The reader role grants only `find` on head and changes. |
+| `python directory_sync.py roles` | On self-managed MongoDB, install the dedicated `welcomepiDirectoryReader`, `welcomepiDirectoryTracker` and `welcomepiDirectoryPublisher` roles. Rerunning replaces those three role definitions. Assign them to the intended accounts separately. The reader role grants only `find` on head and changes. |
 | `python directory_sync.py track` | Supervise one independent worker with the tracker role. It needs the database watch privileges (`changeStream` and `find`), insert/update on the marker, insert on journal and outbox, and insert/update/remove on head and checkpoint. It commits head, checkpoint, changed IDs and the pending batch in one majority transaction. |
 | `python directory_sync.py publish` | Enable only after the broker compatibility check. Use a separate account with `find` and `update` on the outbox and MQTT write on exactly `welcomepi-sync/v1/directory/update`. It marks a batch sent after QoS 2 acknowledgement. Duplicate delivery across a crash is expected. |
 
