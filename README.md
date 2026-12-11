@@ -12,6 +12,8 @@ output.
 
 ## Docker configuration
 
+For an Atlas Free cluster, follow the [M0 deployment guide](docs/atlas-m0.md) for database access, the three worker commands, pilot checks and rollback.
+
 Create `changestream2mqtt.env` with the connection settings for your
 deployment. Replace these example endpoints with ones reachable from the
 container.
@@ -122,3 +124,18 @@ with a `.bad` extension and ignored so event processing can continue.
 
 Mount a Docker volume at the `CACHEDIR` path to keep the cache when the
 container is replaced.
+
+## WelcomePi directory workers
+
+Keep the existing bridge service running. Deploy its internal collection exclusion before starting these independent processes against `makerauth` on a MongoDB 5+ replica set. Each command uses the existing `CHANGE_STREAM_DB` setting. Only the publisher needs MQTT settings.
+
+| Command | Purpose and grants |
+| --- | --- |
+| `python directory_sync.py indexes` | Run once with an operator credential able to list/create collections and create indexes. Creates head, changes, checkpoint, marker and outbox under the `welcomepi_directory_` prefix, with journal uniqueness, outbox delivery and seven-day TTL indexes. Safe to rerun. |
+| `python directory_sync.py roles` | On self-managed MongoDB, install the dedicated `welcomepiDirectoryReader`, `welcomepiDirectoryTracker` and `welcomepiDirectoryPublisher` roles. Rerunning replaces those three role definitions. Assign them to the intended accounts separately. The reader role grants only `find` on head and changes. |
+| `python directory_sync.py track` | Supervise one independent worker with the tracker role. It needs the database watch privileges (`changeStream` and `find`), insert/update on the marker, insert on journal and outbox, and insert/update/remove on head and checkpoint. It commits head, checkpoint, changed IDs and the pending batch in one majority transaction. |
+| `python directory_sync.py publish` | Enable only after the broker compatibility check. Use a separate account with `find` and `update` on the outbox and MQTT write on exactly `welcomepi-sync/v1/directory/update`. It marks a batch sent after QoS 2 acknowledgement. Duplicate delivery across a crash is expected. |
+
+The tracker reads changes across members and cards up to an observed marker, at least once every ten seconds while caught up. It uses that marker's MongoDB cluster timestamp when reading projected records. Unavailable snapshots and large batches produce a revision hint. A lost resume point or directory collection drop/rename starts a new generation at a fresh marker. The old journal ages out by TTL. Run `python -m unittest discover` for wire compatibility and `python test_directory_replica.py 'mongodb://localhost:27017/?replicaSet=rs0'` against a disposable replica set for checkpoint/restart coverage.
+
+Keep the publisher stopped until operators have reviewed deployed wildcard subscriptions and ACLs and replayed representative captured legacy messages. Pilot one Pi before fleet publication. Stop the publisher independently during rollback. [Broker inspection, ACL examples and pilot checks](https://github.com/ManchesterMakerspace/makerspace-rails-2026/blob/master/tools/WelcomePi/MQTT.MD#directory-rollout)

@@ -117,7 +117,7 @@ def process_mongo_update(update_change, database, mqttclient):
     collection = update_change["ns"]["coll"]
     # The Ledger owns private conversation, consent, and outbox records. Never
     # forward or log their contents through the database-wide legacy bridge.
-    if collection.startswith("ledger_"):
+    if collection.startswith(("ledger_", "welcomepi_directory_")):
         return
     operation = update_change["operationType"]
     if collection in ("reservation_cache_revisions", "reservation_attendance_receipts"):
