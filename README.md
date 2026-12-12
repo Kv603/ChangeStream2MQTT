@@ -12,16 +12,26 @@ output.
 
 ## Docker configuration
 
-For an Atlas Free cluster, follow the [M0 deployment guide](docs/atlas-m0.md) for database access, the three worker commands, pilot checks and rollback.
+Use the [Compose project](docker-compose.yml) to run the legacy bridge and directory tracker from the same image. They restart independently and connect directly to MongoDB. The tracker adds one PyMongo change stream. These processes create zero Atlas Database Triggers. The publisher polls the outbox and uses a separate MQTT account.
 
-Create `changestream2mqtt.env` with the connection settings for your
-deployment. Replace these example endpoints with ones reachable from the
-container.
+Use Docker Compose 2.30 or newer. From the repository root, prepare owner-readable `config/legacy.env` and `config/tracker.env`, each with its own `CHANGE_STREAM_DB`. The legacy file also contains the broker and notification settings. If you already keep these files in `/etc/changestream2mqtt`, link that directory as `config`. Compose reads raw environment files so literal dollar signs in credentials are preserved. A legacy environment file can look like this:
 
 ```dotenv
 CHANGE_STREAM_DB=mongodb://mongo.example.com:27017/?replicaSet=rs0
 MQTT_HOST=mqtt.example.com
 ```
+
+For first deployment, install the indexes and roles, start and verify exactly one legacy worker with the internal collection exclusion, then start the tracker. The [Atlas M0 deployment guide](docs/atlas-m0.md) gives the commands, grants, pilot checks and rollback. Once commissioned, manage the project with:
+
+```sh
+docker compose build legacy
+docker compose up -d
+docker compose ps
+```
+
+The default services are `legacy` and `tracker`. Run `docker compose --profile setup run --rm indexes` with the separate installer credential for index setup. After broker review, `docker compose --profile publish up -d publisher` enables delivery to the pilot. To suspend that feed, run `docker compose --profile publish stop publisher`. Both default workers keep running. [Compose profiles](https://docs.docker.com/compose/how-tos/profiles/)
+
+Compose 2.30 reads both default service environment files even when starting only `legacy`. A standalone deployment that needs only the legacy feed can keep using its existing environment file and the Dockerfile’s default command.
 
 ```sh
 docker build -t changestream2mqtt .
@@ -122,8 +132,10 @@ in RAM only. Delete the file and restart the service to clear persisted entries
 after a card or Slack-user mapping changes. Invalid cache files are renamed
 with a `.bad` extension and ignored so event processing can continue.
 
-Mount a Docker volume at the `CACHEDIR` path to keep the cache when the
-container is replaced.
+The Compose service mounts `legacy-cache` at `/var/cache/changestream2mqtt`.
+Set `CACHEDIR=/var/cache/changestream2mqtt` in `legacy.env` to use it. For an
+existing cache, retain its original volume or bind mount and matching `CACHEDIR`
+with a site-specific Compose override when moving the legacy worker.
 
 ## WelcomePi directory workers
 
