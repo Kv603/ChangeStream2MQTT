@@ -1,6 +1,6 @@
 # Deploy ChangeStream2MQTT with MongoDB Atlas M0
 
-Atlas hosts the `makerauth` database. Run ChangeStream2MQTT on an always-on host that can reach Atlas and your MQTT broker. One image runs three separate processes. The default command serves existing MQTT consumers, `track` maintains the WelcomePi journal, and `publish` sends committed revisions. You can commission the tracker and Rails API while the new MQTT publisher is stopped.
+Atlas hosts the `makerauth` database. Run ChangeStream2MQTT on an always-on host that can reach Atlas and your MQTT broker. One [Compose project](../docker-compose.yml) runs three independently managed processes from one image. The default command serves existing MQTT consumers, `track` maintains the WelcomePi journal, and `publish` sends committed revisions. You can commission the tracker and Rails API while the new MQTT publisher is stopped.
 
 ## 1. Connect the host to Atlas
 
@@ -27,16 +27,7 @@ Assign tracker and publisher roles to separate database users. Add the reader ro
 
 ## 3. Prepare the image and configuration
 
-On the bridge host, check out the approved revision containing [directory_sync.py](../directory_sync.py) and build from the repository root. The following commands use a POSIX shell and Docker.
-
-```sh
-image="changestream2mqtt:$(git rev-parse --short=12 HEAD)"
-config=/etc/changestream2mqtt
-docker build -t "$image" .
-docker run --rm "$image" python directory_sync.py --help
-```
-
-Prepare owner-readable environment files outside the checkout in `$config`. Each file contains its own account’s `CHANGE_STREAM_DB`. Use the Atlas-generated URI and percent-encode reserved characters in the username and password. A password-based example has this shape. [Connection string formats](https://www.mongodb.com/docs/manual/reference/connection-string-formats/)
+On the Docker host, check out the approved revision and run the following commands from its repository root with Docker Compose 2.30 or newer. Keep credentials in owner-readable files in `/etc/changestream2mqtt`. On the first install, link that directory as `config` in the checkout. Prepare `legacy.env` and `tracker.env` for the default services, `indexes.env` for provisioning and `publisher.env` when enabling the pilot. Each file contains its own account’s `CHANGE_STREAM_DB`. Use the Atlas-generated URI and percent-encode reserved characters in the username and password. A password-based example has this shape. [Connection string formats](https://www.mongodb.com/docs/manual/reference/connection-string-formats/)
 
 ```dotenv
 CHANGE_STREAM_DB=mongodb+srv://DB_USER:ENCODED_PASSWORD@CLUSTER_HOST/makerauth?authSource=admin&retryWrites=true&w=majority
@@ -49,27 +40,34 @@ CHANGE_STREAM_DB=mongodb+srv://DB_USER:ENCODED_PASSWORD@CLUSTER_HOST/makerauth?a
 | `tracker.env` | Tracker URI only. |
 | `publisher.env` | Publisher URI and the dedicated MQTT account’s host, port, username and password. |
 
+After preparing the files, build the shared image once. The link command is only needed in a new checkout.
+
+```sh
+ln -s /etc/changestream2mqtt config
+docker compose config --quiet
+docker compose build legacy
+```
+
 The bridge speaks plain MQTT to its configured listener. Use a protected broker network or a TLS tunnel reachable **from the container** for an encrypted broker connection. The Atlas URI secures the separate database connection. [Bridge configuration and status topics](../README.md#docker-configuration)
 
 ## 4. Install indexes, deploy the legacy bridge and start one tracker
 
 ```sh
-docker run --rm --env-file "$config/indexes.env" "$image" python directory_sync.py indexes
+docker compose --profile setup run --rm indexes
 ```
 
 In Atlas Data Explorer, verify all five `welcomepi_directory_*` collections from the table above. On `changes`, verify the unique compound index on `generation, revision`. On `outbox`, verify the compound index on `sent, _id`. Both collections need a TTL index on `expiresAt` with `expireAfterSeconds: 0`. The installer can be rerun.
 
-Upgrade each existing legacy bridge using its current supervisor, broker settings and volume mounts. Verify it is running the `welcomepi_directory_` exclusion before the tracker’s first write. For a **first installation**, the first command below starts the legacy worker. An existing installation should already have that worker. Running a second legacy watcher for the same feed duplicates deliveries.
+For a **first installation**, start the legacy worker and verify that the existing topics are arriving before starting one tracker.
 
 ```sh
-# First installation only
-docker run -d --name changestream-legacy --restart unless-stopped \
-  --env-file "$config/legacy.env" "$image"
-
-# Both new and existing installations
-docker run -d --name changestream-tracker --restart unless-stopped \
-  --env-file "$config/tracker.env" "$image" python directory_sync.py track
+docker compose up -d legacy
+docker compose ps legacy
+# After verifying legacy delivery and the internal collection exclusion
+docker compose up -d tracker
 ```
+
+For an **existing standalone bridge**, upgrade it in place with its broker settings, cache mount and new prefix exclusion. Leave it serving the legacy feed and run only `docker compose up -d tracker` for this rollout. When moving the legacy worker into Compose, transfer its settings and mounts, disable its old supervisor and hand off to the Compose `legacy` service. Two simultaneous legacy watchers duplicate deliveries. Once Compose owns both workers, plain `docker compose up -d` starts the pair. Use service-specific commands while a standalone legacy worker is active.
 
 Confirm that the broker reports the existing bridge online on `ChangeStream2MQTT/status/mongodb` and that an existing consumer still receives its expected topics. Deploy the companion Rails directory endpoints with the reader grants. Leave the directory publisher stopped.
 
@@ -78,7 +76,7 @@ Confirm that the broker reports the existing bridge online on `ChangeStream2MQTT
 Run this from the Docker host during a quiet interval. It uses the tracker’s Atlas connection, reads the majority-committed head twice, and reads at most one projected ID from each source collection at the second timestamp. It prints only the generation, revision and timestamp. The head exists only after the tracker’s checkpoint transaction commits. [MongoDB snapshot reads](https://www.mongodb.com/docs/manual/reference/read-concern-snapshot/)
 
 ```sh
-docker exec -i changestream-tracker python - <<'PY'
+docker compose exec -T tracker python - <<'PY'
 import os
 import time
 from bson.timestamp import Timestamp
@@ -115,10 +113,9 @@ With no member or card writes, expect equal revision numbers and an advancing ti
 Inspect deployed broker ACLs and matching wildcard subscriptions, including offline persistent clients. Replay captured inserts, updates (including a null lookup), replacements and key-only deletes through an isolated copy of a deployed legacy consumer. Compare the topic, payload bytes, QoS and retain flag. After those checks, grant the publisher write access to **only** `welcomepi-sync/v1/directory/update` and grant one pilot Pi read access. Preserve the existing legacy ACLs.
 
 ```sh
-docker run -d --name changestream-directory-publisher --restart unless-stopped \
-  --env-file "$config/publisher.env" "$image" python directory_sync.py publish
+docker compose --profile publish up -d publisher
 ```
 
 Use a test assignment followed by revocation. Verify the pilot sees both, including after a reconnect, and that the legacy consumer still receives one publication per source change. A pilot subscriber should receive an `update` envelope at QoS 2 with retain false. The publisher sets `sent: true` on the outbox row after broker acknowledgement. A repeated revision after publisher restart is safe for the Pi to discard. During three unchanged awake intervals, use client-side command counts to verify three head checks and zero directory record queries. Dim, sleep and wake the pilot before enabling the fleet. [Kiosk commissioning and rollout](https://github.com/ManchesterMakerspace/makerspace-rails-2026/blob/8cc1c2a8fc4e83d6623a345b0f247603d6d4fe4c/tools/WelcomePi/MQTT.MD#directory-rollout)
 
-For rollback, stop the new publisher with `docker stop changestream-directory-publisher`, disable its deployment in the supervisor and restore the previous kiosk release. Keep the legacy worker and its prefix exclusion running. Preserve the journal and checkpoint for resume. A lost MongoDB resume history starts a new generation and requires a fresh verified snapshot on the Pi.
+For rollback, stop the new publisher with `docker compose --profile publish stop publisher`, omit the publish profile from subsequent deployments and restore the previous kiosk release. Keep the legacy worker and its prefix exclusion running. Preserve the journal and checkpoint for resume. A lost MongoDB resume history starts a new generation and requires a fresh verified snapshot on the Pi.

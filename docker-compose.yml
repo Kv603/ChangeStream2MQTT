@@ -1,0 +1,43 @@
+name: changestream2mqtt
+
+x-worker: &worker
+  image: changestream2mqtt:local
+  pull_policy: never
+  restart: unless-stopped
+
+services:
+  legacy:
+    <<: *worker
+    build: .
+    env_file:
+      - path: ./config/legacy.env
+        format: raw
+    volumes:
+      - legacy-cache:/var/cache/changestream2mqtt
+
+  tracker:
+    <<: *worker
+    command: ["python", "directory_sync.py", "track"]
+    env_file:
+      - path: ./config/tracker.env
+        format: raw
+
+  publisher:
+    <<: *worker
+    profiles: [publish]
+    command: ["python", "directory_sync.py", "publish"]
+    env_file:
+      - path: ./config/publisher.env
+        format: raw
+
+  indexes:
+    <<: *worker
+    profiles: [setup]
+    restart: "no"
+    command: ["python", "directory_sync.py", "indexes"]
+    env_file:
+      - path: ./config/indexes.env
+        format: raw
+
+volumes:
+  legacy-cache:
