@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from bson import ObjectId
 from bson.timestamp import Timestamp
@@ -16,6 +16,17 @@ def pending_packets(client):
 
 
 class WireCompatibility(unittest.TestCase):
+    def test_publisher_backs_off_only_when_empty_and_drains_without_waiting(self):
+        client, db = MagicMock(), MagicMock()
+        client.is_connected.side_effect = [False] + [True] * 9 + [KeyboardInterrupt]
+        results = [False] * 6 + [True, True, False]
+        with patch.object(sync, "publish_pending", side_effect=results) as publish, \
+                patch.object(sync.time, "sleep") as sleep, self.assertRaises(KeyboardInterrupt):
+            sync.publish_outbox(db, client)
+        self.assertEqual(publish.call_args_list, [call(db, client)] * len(results))
+        # The first wait is offline. Two consecutive deliveries reset the idle interval.
+        self.assertEqual(sleep.call_args_list, [call(s) for s in (0.5, 0.5, 1, 2, 4, 8, 8, 0.5)])
+
     @patch("time.time", return_value=1700000000.9)
     def test_one_exact_legacy_publication_per_source_change_and_none_on_journal_replay(self, clock):
         client = legacy.mqtt.Client(legacy.mqtt.CallbackAPIVersion.VERSION2)
