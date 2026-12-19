@@ -180,6 +180,20 @@ def publish_pending(db, client):
     return True
 
 
+def publish_outbox(db, client):
+    """Drain queued revisions without a pause, then slow down on an empty outbox."""
+    idle = 0.5
+    while True:
+        if not client.is_connected():
+            # Paho reconnects in its network thread. No database reads while offline.
+            time.sleep(0.5)
+        elif publish_pending(db, client):
+            idle = 0.5
+        else:
+            time.sleep(idle)
+            idle = min(8, idle * 2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("indexes", "roles", "track", "publish"))
@@ -206,8 +220,8 @@ def main():
                 try:
                     if mode == "track":
                         track(db)
-                    elif not client.is_connected() or not publish_pending(db, client):
-                        time.sleep(0.5)
+                    else:
+                        publish_outbox(db, client)
                 except (PyMongoError, CheckpointChanged, OSError, RuntimeError) as error:
                     LOG.warning("Directory %s retry (%s)", mode, type(error).__name__)
                     time.sleep(2)
