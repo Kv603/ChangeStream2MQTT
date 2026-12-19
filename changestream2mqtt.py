@@ -96,10 +96,12 @@ def slack_user_for_member(database, member_id):
     return f"<@{result['slack_id']}>" if result and result.get("slack_id") else ""
 
 
-def handle_slack_change(database, collection, operation, document, now_ms=None):
+def handle_slack_change(database, collection, operation, document, now_ms=None, *, updated_fields=None):
     """Construct and send Slack messages for supported MongoDB changes."""
     now_ms = time.time() * 1000 if now_ms is None else now_ms
     if collection == "members" and operation in ("insert", "update", "replace"):
+        if operation == "update" and "expirationTime" not in (updated_fields or {}):
+            return False
         expiry = document.get("expirationTime")
         if (document.get("status") == "activeMember" and document.get("cardID")
                 and expiry is not None and normalize_epoch_ms(expiry) > now_ms):
@@ -159,7 +161,8 @@ def process_mongo_update(update_change, database, mqttclient):
             now_ms=lambda: time.time() * 1000,
         ))
     if has_full_document:
-        handle_slack_change(database, collection, operation, document)
+        updated_fields = (update_change.get("updateDescription") or {}).get("updatedFields")
+        handle_slack_change(database, collection, operation, document, updated_fields=updated_fields)
 
 
 def publish_to_mqtt(mqttclient, collection, operation, document):
