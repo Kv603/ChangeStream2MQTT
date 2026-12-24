@@ -249,9 +249,17 @@ class SlackChangeTests(unittest.TestCase):
             "firstname": "Ada", "lastname": "Lovelace",
             "expirationTime": now_ms + (22 * 24 * 60 * 60 * 1000),
         }
-        with patch.object(app, "push_to_slack", new=AsyncMock(return_value=True)) as push:
-            app.handle_slack_change(self.database, "members", "update", document,
-                                    now_ms=now_ms)
+        change = {
+            "ns": {"coll": "members"}, "operationType": "update", "fullDocument": document,
+            "updateDescription": {"updatedFields": {
+                "expirationTime": document["expirationTime"], "firstname": "Ada",
+            }},
+        }
+        with patch.object(app.time, "time", return_value=now_ms / 1000), \
+                patch.object(app, "publish_to_mqtt"), \
+                patch.object(app, "push_to_slack", new=AsyncMock(return_value=True)) as push:
+            app.process_mongo_update(change, self.database, None)
+        push.assert_awaited_once()
         self.assertIn("expires in 3 weeks", push.await_args.args[0])
         self.assertIn("<@U456>", push.await_args.args[0])
 
@@ -350,13 +358,33 @@ class DispatcherTests(unittest.TestCase):
         self.mqtt.publish.side_effect = lambda *_args: order.append("mqtt") or (0,)
         with patch.object(
             app, "handle_slack_change",
-            side_effect=lambda *_args: order.append("slack"),
+            side_effect=lambda *_args, **_kwargs: order.append("slack"),
         ) as slack:
             app.process_mongo_update(self.change("widgets"), self.database, self.mqtt)
         slack.assert_called_once()
         self.mqtt.publish.assert_called_once()
         self.assertEqual(self.mqtt.publish.call_args.args[0], "widgets/insert")
         self.assertEqual(order, ["mqtt", "slack"])
+
+    def test_member_updates_without_expiration_change_only_publish_to_mqtt(self):
+        for metadata in (
+            {},
+            {"updateDescription": {"updatedFields": {"firstname": "Ada"}}},
+            {"updateDescription": {"updatedFields": {}, "removedFields": ["expirationTime"]}},
+        ):
+            change = self.change("members", "update")
+            change.update(metadata)
+            change["fullDocument"].update(status="activeMember", cardID="CARD",
+                                          expirationTime=4_102_444_800_000)
+            self.mqtt.publish.reset_mock()
+            with self.subTest(metadata=metadata), patch.object(app, "push_to_slack") as push, \
+                    patch.object(app, "normalize_epoch_ms") as normalize:
+                app.process_mongo_update(change, self.database, self.mqtt)
+                self.mqtt.publish.assert_called_once()
+                self.assertEqual(self.mqtt.publish.call_args.args[0], "members/update")
+                normalize.assert_not_called()
+                self.database.slack_users.find_one.assert_not_called()
+                push.assert_not_called()
 
     def test_null_update_lookup_publishes_to_mqtt_and_skips_slack(self):
         change = {
